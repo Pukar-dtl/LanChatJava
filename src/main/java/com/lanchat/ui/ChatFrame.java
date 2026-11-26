@@ -1,7 +1,5 @@
 package com.lanchat.ui;
 
-import com.lanchat.db.DatabaseManager;
-import com.lanchat.model.Message;
 import com.lanchat.net.ChatServer;
 
 import javax.swing.*;
@@ -11,27 +9,28 @@ import java.awt.event.*;
 import java.io.*;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class ChatFrame extends JFrame {
 
-    private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
-
     private final String username;
     private final String serverHost;
     private final int serverPort;
-    private final DatabaseManager db;
 
     private final DefaultListModel<String> usersModel = new DefaultListModel<>();
     private final JList<String> usersList = new JList<>(usersModel);
     private final JTextPane chatPane = new JTextPane();
     private final JTextField inputField = new JTextField();
     private final JLabel statusLabel = new JLabel("Connecting…");
+    private final JToggleButton darkToggle = new JToggleButton("🌙");
     private final StyledDocument doc = chatPane.getStyledDocument();
+
+    /** message-id per rendered block of text (start offset -> id) */
+    private final List<Long> lineIds = new ArrayList<>();
+    private final List<Integer> lineStarts = new ArrayList<>();
 
     private Socket socket;
     private BufferedReader in;
@@ -43,61 +42,72 @@ public class ChatFrame extends JFrame {
 
     private String currentPeer = "ALL";
 
-    public ChatFrame(String username, String serverHost, int serverPort,
-                     DatabaseManager db, ChatServer server) {
+    public ChatFrame(String username, String serverHost, int serverPort, ChatServer server) {
         super("LAN Chat — " + username);
         this.username = username;
         this.serverHost = serverHost;
         this.serverPort = serverPort;
-        this.db = db;
 
         buildUi();
+        applyThemeColors();
         setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
         addWindowListener(new WindowAdapter() {
             @Override public void windowClosing(WindowEvent e) { shutdown(); }
         });
 
-        pack();
-        setSize(880, 600);
+        setSize(900, 620);
         setLocationRelativeTo(null);
 
         connect();
-        if (server != null) {
-            statusLabel.setText("Hosting on port " + serverPort + " — connected as " + username);
-        }
+        if (server != null) statusLabel.setText("Hosting on " + serverPort + " — connected as " + username);
     }
 
     private void buildUi() {
-        // for header ig
         JPanel header = new JPanel(new BorderLayout());
         header.setBorder(BorderFactory.createEmptyBorder(8, 12, 8, 12));
-        header.setBackground(new Color(0x2A5DB0));
+        header.setBackground(Theme.headerBg());
+        header.setName("header");
+
         JLabel title = new JLabel("LAN Chat");
         title.setForeground(Color.WHITE);
         title.setFont(title.getFont().deriveFont(Font.BOLD, 16f));
         statusLabel.setForeground(new Color(0xDDEEFF));
-        header.add(title, BorderLayout.WEST);
-        header.add(statusLabel, BorderLayout.EAST);
 
-        // sidebar code (I hope it works or else I quit my degree)
+        darkToggle.setToolTipText("Toggle dark mode");
+        darkToggle.addActionListener(e -> {
+            Theme.dark = darkToggle.isSelected();
+            Theme.apply();
+            applyThemeColors();
+        });
+
+        JPanel headerRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        headerRight.setOpaque(false);
+        headerRight.add(statusLabel);
+        headerRight.add(darkToggle);
+
+        header.add(title, BorderLayout.WEST);
+        header.add(headerRight, BorderLayout.EAST);
+
         usersList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         usersList.setCellRenderer(new UserCellRenderer());
         JScrollPane usersScroll = new JScrollPane(usersList);
-        usersScroll.setPreferredSize(new Dimension(200, 0));
+        usersScroll.setPreferredSize(new Dimension(210, 0));
         usersScroll.setBorder(BorderFactory.createTitledBorder("Online"));
         usersList.addListSelectionListener(e -> {
             if (e.getValueIsAdjusting()) return;
             String sel = usersList.getSelectedValue();
             if (sel != null && !sel.equals(username)) {
-                currentPeer = "ALL".equals(sel) ? "ALL" : sel;
+                currentPeer = sel.equals("ALL") ? "ALL" : sel;
                 reloadHistory();
             }
         });
 
-        // this is where the twits meet the tats
         chatPane.setEditable(false);
-        chatPane.setBackground(new Color(0xFAFAFA));
         chatPane.setBorder(BorderFactory.createEmptyBorder(8, 12, 8, 12));
+        chatPane.addMouseListener(new MouseAdapter() {
+            @Override public void mousePressed(MouseEvent e)  { maybeShowContext(e); }
+            @Override public void mouseReleased(MouseEvent e) { maybeShowContext(e); }
+        });
         JScrollPane chatScroll = new JScrollPane(chatPane);
 
         inputField.setFont(inputField.getFont().deriveFont(14f));
@@ -122,16 +132,55 @@ public class ChatFrame extends JFrame {
         getContentPane().setLayout(new BorderLayout());
         getContentPane().add(header, BorderLayout.NORTH);
         getContentPane().add(main, BorderLayout.CENTER);
+
         usersModel.addElement("ALL");
     }
 
-    // socket code
+    private void applyThemeColors() {
+        getContentPane().setBackground(UIManager.getColor("Panel.background"));
+        chatPane.setBackground(Theme.bodyBg());
+        chatPane.setForeground(Theme.bodyFg());
+        inputField.setBackground(UIManager.getColor("TextField.background"));
+        inputField.setForeground(UIManager.getColor("TextField.foreground"));
+        usersList.setBackground(UIManager.getColor("List.background"));
+        usersList.setForeground(UIManager.getColor("List.foreground"));
+        repaint();
+        reloadHistory(); 
+    }
+
+    private void maybeShowContext(MouseEvent e) {
+        if (!e.isPopupTrigger()) return;
+        int pos = chatPane.viewToModel2D(e.getPoint());
+        Long id = findMessageIdAt(pos);
+        if (id == null) return;
+
+        JPopupMenu menu = new JPopupMenu();
+        JMenuItem del = new JMenuItem("Delete this message");
+        del.addActionListener(a -> {
+            out.println("DELETE|" + id);
+            lineIds.remove(id);          // optimistic; server will confirm via DEL
+            reloadHistory();
+        });
+        menu.add(del);
+        menu.show(chatPane, e.getX(), e.getY());
+    }
+
+    private Long findMessageIdAt(int charPos) {
+        int idx = -1;
+        for (int i = 0; i < lineStarts.size(); i++) {
+            if (lineStarts.get(i) <= charPos) idx = i; else break;
+        }
+        if (idx < 0 || idx >= lineIds.size()) return null;
+        return lineIds.get(idx);
+    }
+
+    //netwirking
 
     private void connect() {
         io.submit(() -> {
             try {
                 socket = new Socket(serverHost, serverPort);
-                in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+                in  = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
                 out = new PrintWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true);
                 connected = true;
                 out.println("LOGIN|" + username);
@@ -151,31 +200,48 @@ public class ChatFrame extends JFrame {
                 connected = false;
             }
         });
+
+        SwingUtilities.invokeLater(() -> {
+            // load history 
+            Timer t = new Timer(400, ev -> {
+                reloadHistory();
+                ((Timer) ev.getSource()).stop();
+            });
+            t.setRepeats(false);
+            t.start();
+        });
     }
 
     private void handleServerLine(String line) {
         String[] p = line.split("\\|", -1);
         switch (p[0]) {
-            case "OK" -> appendSystem(p.length > 1 ? p[1] : "OK");
-            case "ERROR" -> {
-                JOptionPane.showMessageDialog(this, p.length > 1 ? p[1] : "Server error",
-                        "Error", JOptionPane.ERROR_MESSAGE);
-            }
+            case "OK"    -> appendSystem(p.length > 1 ? p[1] : "OK");
+            case "ERROR" -> JOptionPane.showMessageDialog(this, p.length > 1 ? p[1] : "Server error",
+                    "Error", JOptionPane.ERROR_MESSAGE);
             case "USERS" -> {
                 String[] names = p.length > 1 && !p[1].isEmpty() ? p[1].split(",") : new String[0];
                 usersModel.clear();
                 usersModel.addElement("ALL");
                 for (String n : names) if (!n.equals(username)) usersModel.addElement(n);
             }
-            case "JOIN" -> appendSystem(p[1] + " joined");
+            case "JOIN"  -> appendSystem(p[1] + " joined");
             case "LEAVE" -> appendSystem(p[1] + " left");
-            case "SYS" -> appendSystem(p[1]);
-            case "MSG" -> {
-                String sender = p[1];
-                String recipient = p[2];
-                String ts = p[4];
-                String text = p[5];
-                appendMessage(sender, recipient, text, ts);
+            case "SYS"   -> appendSystem(p[1]);
+            case "MSG"   -> {
+                long id = Long.parseLong(p[3]);
+                appendMessage(id, p[1], p[2], p[5], p[4]);
+            }
+            case "HIST"  -> {
+                long id = Long.parseLong(p[1]);
+                String sender = p[2], recipient = p[3], ts = p[4];
+                boolean deleted = "1".equals(p[5]);
+                String text = p.length > 6 ? p[6] : "";
+                appendHistoryRow(id, sender, recipient, text, ts, deleted);
+            }
+            case "HISTEND" -> { /* nothing */ }
+            case "DEL" -> {
+                long id = Long.parseLong(p[1]);
+                reloadHistory();
             }
         }
     }
@@ -187,47 +253,52 @@ public class ChatFrame extends JFrame {
         inputField.setText("");
     }
 
-    // I keep the read history so someone could look at their ex's text back to back
-
     private void reloadHistory() {
+        lineIds.clear();
+        lineStarts.clear();
         chatPane.setText("");
         appendSystem("── history with " + ("ALL".equals(currentPeer) ? "everyone" : currentPeer) + " ──");
-        io.submit(() -> {
-            try {
-                List<Message> history = db.fetchHistory(username, currentPeer, 200);
-                SwingUtilities.invokeLater(() -> {
-                    for (Message m : history) {
-                        appendMessage(m.sender(), m.recipient(), m.plaintext(),
-                                m.sentAt().format(TIME_FMT));
-                    }
-                });
-            } catch (Exception ex) {
-                SwingUtilities.invokeLater(() -> appendSystem("History load failed: " + ex.getMessage()));
-            }
-        });
+        if (connected && out != null) out.println("HISTORY|" + currentPeer);
     }
 
-    private void appendMessage(String sender, String recipient, String text, String ts) {
+    // render
+
+    private void appendMessage(long id, String sender, String recipient, String text, String ts) {
+        renderRow(id, sender, recipient, text, ts, false);
+    }
+
+    private void appendHistoryRow(long id, String sender, String recipient, String text, String ts, boolean deleted) {
+        renderRow(id, sender, recipient, text, ts, deleted);
+    }
+
+    private void renderRow(long id, String sender, String recipient, String text, String ts, boolean deleted) {
         boolean mine = sender.equals(username);
         boolean isBroadcast = "ALL".equals(recipient);
-        Color nameColor = mine ? new Color(0x1B8A3A) : new Color(0x2A5DB0);
 
         try {
+            int start = doc.getLength();
+            lineIds.add(id);
+            lineStarts.add(start);
+
             SimpleAttributeSet meta = new SimpleAttributeSet();
-            StyleConstants.setForeground(meta, Color.GRAY);
+            StyleConstants.setForeground(meta, Theme.metaFg());
             StyleConstants.setFontSize(meta, 11);
             StyleConstants.setItalic(meta, true);
             String head = (isBroadcast && !mine ? "[" + sender + " → all]" : "[" + ts + "] " + (mine ? "me" : sender));
             doc.insertString(doc.getLength(), head + " ", meta);
 
             SimpleAttributeSet body = new SimpleAttributeSet();
-            StyleConstants.setForeground(body, mine ? new Color(0x1B4A8A) : new Color(0x222222));
+            StyleConstants.setForeground(body, mine ? Theme.msgMine() : Theme.msgOther());
             StyleConstants.setFontSize(body, 13);
-            if (text.contains("**")) {
+            if (deleted) {
+                SimpleAttributeSet gone = new SimpleAttributeSet();
+                StyleConstants.setForeground(gone, Theme.metaFg());
+                StyleConstants.setItalic(gone, true);
+                doc.insertString(doc.getLength(), "(message deleted)", gone);
+            } else if (text.contains("**")) {
                 String[] parts = text.split("\\*\\*");
                 for (int i = 0; i < parts.length; i++) {
-                    if (i % 2 == 1) StyleConstants.setBold(body, true);
-                    else StyleConstants.setBold(body, false);
+                    StyleConstants.setBold(body, i % 2 == 1);
                     doc.insertString(doc.getLength(), parts[i], body);
                 }
                 StyleConstants.setBold(body, false);
@@ -242,7 +313,7 @@ public class ChatFrame extends JFrame {
     private void appendSystem(String text) {
         try {
             SimpleAttributeSet s = new SimpleAttributeSet();
-            StyleConstants.setForeground(s, new Color(0x777777));
+            StyleConstants.setForeground(s, Theme.sysFg());
             StyleConstants.setItalic(s, true);
             StyleConstants.setFontSize(s, 11);
             doc.insertString(doc.getLength(), text + "\n", s);

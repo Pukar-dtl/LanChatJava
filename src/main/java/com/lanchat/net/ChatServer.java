@@ -1,14 +1,18 @@
 package com.lanchat.net;
 
 import com.lanchat.db.DatabaseManager;
+import com.lanchat.model.Message;
 
-import java.io.*;
+import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.*;
-import java.util.concurrent.*;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class ChatServer {
 
@@ -16,6 +20,8 @@ public class ChatServer {
         void onLog(String line);
         void onClientCount(int count);
     }
+
+    private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
 
     private final int port;
     private final DatabaseManager db;
@@ -80,19 +86,49 @@ public class ChatServer {
     void routeMessage(String sender, String recipient, String text) {
         try {
             long id = db.saveMessage(sender, recipient, text);
-            String ts = LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss"));
+            String ts = LocalDateTime.now().format(TIME_FMT);
             String out = "MSG|" + sender + "|" + recipient + "|" + id + "|" + ts + "|" + text;
             if ("ALL".equals(recipient)) {
                 for (ClientHandler c : clients.values()) c.send(out);
             } else {
                 ClientHandler target = clients.get(recipient);
-                ClientHandler self = clients.get(sender);
+                ClientHandler self   = clients.get(sender);
                 if (target != null) target.send(out);
                 if (self != null && self != target) self.send(out);
                 if (target == null && self != null) self.send("SYS|User " + recipient + " is not online.");
             }
         } catch (Exception ex) {
             log("DB error: " + ex.getMessage());
+        }
+    }
+
+    /** Server-side history fetch: client asks, server reads DB (server owns the key). */
+    void sendHistory(String requester, String peer, ClientHandler to) {
+        try {
+            List<Message> history = db.fetchHistory(requester, peer, 200);
+            for (Message m : history) {
+                String ts = m.sentAt().format(TIME_FMT);
+                String text = m.isDeleted() ? "" : m.plaintext();
+                to.send("HIST|" + m.id() + "|" + m.sender() + "|" + m.recipient()
+                        + "|" + ts + "|" + (m.isDeleted() ? "1" : "0") + "|" + text);
+            }
+            to.send("HISTEND");
+        } catch (Exception ex) {
+            to.send("SYS|History fetch failed: " + ex.getMessage());
+        }
+    }
+
+    void deleteMessage(String requester, long id) {
+        try {
+            boolean ok = db.deleteMessage(id, requester);
+            if (ok) {
+                for (ClientHandler c : clients.values()) c.send("DEL|" + id + "|" + requester);
+            } else {
+                ClientHandler self = clients.get(requester);
+                if (self != null) self.send("SYS|You cannot delete message #" + id);
+            }
+        } catch (Exception ex) {
+            log("Delete error: " + ex.getMessage());
         }
     }
 }

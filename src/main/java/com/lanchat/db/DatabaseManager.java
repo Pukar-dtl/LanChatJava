@@ -44,13 +44,26 @@ public class DatabaseManager {
         }
     }
 
-    public List<Message> fetchHistory(String me, String peer, int limit) throws SQLException {
-        // Returns messages where (sender=me and recipient=peer) OR (sender=peer and recipient=me)
-        // For broadcast, peer == "ALL"
+    /** Soft-delete: only allowed for the sender or the original recipient. */
+    public boolean deleteMessage(long id, String requester) throws SQLException {
         String sql = """
-            SELECT id, sender, recipient, ciphertext, iv, sent_at
+            UPDATE messages SET deleted=1
+            WHERE id=? AND deleted=0 AND (sender=? OR recipient=?)
+            """;
+        try (Connection c = DriverManager.getConnection(url, user, password);
+             PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setLong(1, id);
+            ps.setString(2, requester);
+            ps.setString(3, requester);
+            return ps.executeUpdate() > 0;
+        }
+    }
+
+    public List<Message> fetchHistory(String me, String peer, int limit) throws SQLException {
+        String sql = """
+            SELECT id, sender, recipient, ciphertext, iv, sent_at, deleted
             FROM messages
-            WHERE (sender=? AND recipient=?) OR (sender=? AND recipient=?)
+            WHERE ((sender=? AND recipient=?) OR (sender=? AND recipient=?))
             ORDER BY id DESC LIMIT ?
             """;
         List<Message> out = new ArrayList<>();
@@ -63,14 +76,16 @@ public class DatabaseManager {
             ps.setInt(5, limit);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    String plain = CryptoUtil.decrypt(
-                            rs.getString("ciphertext"), rs.getString("iv"));
+                    String plain = rs.getInt("deleted") == 1
+                            ? null
+                            : CryptoUtil.decrypt(rs.getString("ciphertext"), rs.getString("iv"));
                     out.add(new Message(
                             rs.getLong("id"),
                             rs.getString("sender"),
                             rs.getString("recipient"),
                             plain,
-                            rs.getTimestamp("sent_at").toLocalDateTime()));
+                            rs.getTimestamp("sent_at").toLocalDateTime(),
+                            rs.getInt("deleted") == 1));
                 }
             }
         }
